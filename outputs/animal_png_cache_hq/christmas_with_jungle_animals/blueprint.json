@@ -1,0 +1,158 @@
+{
+  "book_title": "Christmas Jungle Activity Pack",
+  "tagline": "100 pages of festive fun with adorable jungle animals!",
+  "palette": {
+    "primary": "#1B4D3E",
+    "secondary": "#C41E3A",
+    "accent": "#FFD700",
+    "soft_bg": "#F4F9F5"
+  },
+  "feature_badges": [
+    "\ud83e\udd81 26 Jungle A-Z Pages",
+    "\ud83c\udf81 Counting & Matching",
+    "\ud83c\udfa8 18 Coloring Pages"
+  ],
+  "alphabets": [
+    {
+      "letter": "A",
+      "animal": "Alligator"
+    },
+    {
+      "letter": "B",
+      "animal": "Baboon"
+    },
+    {
+      "letter": "C",
+      "animal": "Capybara"
+    },
+    {
+      "letter": "D",
+      "animal": "Dolphin"
+    },
+    {
+      "letter": "E",
+      "animal": "Elephant"
+    },
+    {
+      "letter": "F",
+      "animal": "Flamingo"
+    },
+    {
+      "letter": "G",
+      "animal": "Gorilla"
+    },
+    {
+      "letter": "H",
+      "animal": "Hippopotamus"
+    },
+    {
+      "letter": "I",
+      "animal": "Iguana"
+    },
+    {
+      "letter": "J",
+      "animal": "Jaguar"
+    },
+    {
+      "letter": "K",
+      "animal": "Kangaroo"
+    },
+    {
+      "letter": "L",
+      "animal": "Lemur"
+    },
+    {
+      "letter": "M",
+      "animal": "Meerkat"
+    },
+    {
+      "letter": "N",
+      "animal": "Newt"
+    },
+    {
+      "letter": "O",
+      "animal": "Orangutan"
+    },
+    {
+      "letter": "P",
+      "animal": "Panther"
+    },
+    {
+      "letter": "Q",
+      "animal": "Quokka"
+    },
+    {
+      "letter": "R",
+      "animal": "Rhinoceros"
+    },
+    {
+      "letter": "S",
+      "animal": "Sloth"
+    },
+    {
+      "letter": "T",
+      "animal": "Tiger"
+    },
+    {
+      "letter": "U",
+      "animal": "Uakari"
+    },
+    {
+      "letter": "V",
+      "animal": "Vervet"
+    },
+    {
+      "letter": "W",
+      "animal": "Warthog"
+    },
+    {
+      "letter": "X",
+      "animal": "Xerus"
+    },
+    {
+      "letter": "Y",
+      "animal": "Yak"
+    },
+    {
+      "letter": "Z",
+      "animal": "Zebra"
+    }
+  ],
+  "counting_animals": [
+    "Baby Chimpanzee",
+    "Tiny Tree Frog",
+    "Sleepy Sloth",
+    "Happy Hippo",
+    "Bouncy Baboon",
+    "Plump Panda",
+    "Chubby Cheetah",
+    "Merry Meerkat",
+    "Jolly Jaguar",
+    "Prancing Panther",
+    "Silly Squirrel",
+    "Cozy Koala",
+    "Gentle Giraffe",
+    "Daring Dingo",
+    "Active Antelope"
+  ],
+  "coloring_animals": [
+    "Dancing Monkey",
+    "Singing Toucan",
+    "Skiing Penguin",
+    "Surfing Turtle",
+    "Baking Panda",
+    "Painting Tiger",
+    "Reading Sloth",
+    "Flying Parrot",
+    "Jumping Lemur",
+    "Playing Zebra",
+    "Skating Hippo",
+    "Hugging Koala",
+    "Running Cheetah",
+    "Smiling Giraffe",
+    "Climbing Leopard",
+    "Waving Elephant",
+    "Swimming Otter",
+    "Laughing Hyena"
+  ]
+}
