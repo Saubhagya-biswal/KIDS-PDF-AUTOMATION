@@ -1,23 +1,29 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import random
+import re
 import string
 import time
 import traceback
+import urllib.parse
+import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from google import genai
 from google.genai import types
+import imageio.v2 as imageio
 from jinja2 import Template
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 from playwright.sync_api import sync_playwright
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pypdf import PdfReader, PdfWriter
 from starlette.middleware.cors import CORSMiddleware
 import uvicorn
@@ -29,16 +35,17 @@ API_KEY = os.getenv("GEMINI_API_KEY")
 if not API_KEY:
   raise ValueError("GEMINI_API_KEY not found. Check your .env file.")
 
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+
 client = genai.Client(api_key=API_KEY)
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_ROOT = BASE_DIR / "outputs"
-CACHE_ROOT = OUTPUT_ROOT / "cache_v2"
+CACHE_ROOT = OUTPUT_ROOT / "animal_png_cache"
 OUTPUT_ROOT.mkdir(exist_ok=True)
 CACHE_ROOT.mkdir(exist_ok=True)
 
-# --- FASTAPI APP & CORS ---
-app = FastAPI(title="Kids 100-Page Activity Book Automation API")
+app = FastAPI(title="AI Multi-Animal Kids Book & Video Automation Engine")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -49,17 +56,33 @@ app.add_middleware(
 
 JOBS: dict[str, dict] = {}
 _CACHED_MODELS: list[str] = []
+_GEMINI_IMAGE_BLOCKED = False
 
 
-class BookRequest(BaseModel):
-  theme: str = "Christmas"
-  age_group: str = "3-5"
-  primary_color: str = "#C81E1E"
-  secondary_color: str = "#15803D"
-  accent_color: str = "#F59E0B"
+class DynamicBookRequest(BaseModel):
+  theme: str = Field(
+      default="Dinosaurs",
+      description=(
+          "Any animal or kids theme: Dinosaurs, Jungle Animals, Ocean"
+          " Creatures, Farm Animals, Forest Animals, Arctic Animals, etc."
+      ),
+  )
+  book_title: str | None = Field(
+      default=None,
+      description="Optional custom title. Leave null for AI-generated title.",
+  )
+  age_group: str = Field(default="3-5")
+  total_pages: int = Field(default=100, ge=30, le=120)
+  art_style_prompt: str = Field(
+      default=(
+          "Cute kawaii baby animal children's storybook illustration, big"
+          " expressive eyes, clean bold outlines, cheerful studio white"
+          " background"
+      ),
+  )
 
 
-# --- MODEL DISCOVERY & RETRY HELPERS ---
+# --- MODEL DISCOVERY & TEXT PLANNER ---
 def _get_available_models() -> list[str]:
   global _CACHED_MODELS
   if _CACHED_MODELS:
@@ -121,7 +144,7 @@ def _is_transient_error(err: Exception) -> bool:
   )
 
 
-def _call_text_json_sync(prompt: str) -> dict:
+def _call_gemini_json_sync(prompt: str) -> dict:
   models_to_try = _resolve_text_models()
   last_err = None
 
@@ -143,330 +166,170 @@ def _call_text_json_sync(prompt: str) -> dict:
       last_err = e
       if _is_transient_error(e):
         wait_sec = 3 * (attempt + 1)
-        print(
-            f"Text model {model_name} busy (attempt {attempt + 1}/5), retrying"
-            f" in {wait_sec}s..."
-        )
         time.sleep(wait_sec)
         continue
-      print(f"Text model {model_name} error: {e}")
+      print(f"Model {model_name} error: {e}")
 
-  raise RuntimeError(f"All text model attempts failed: {last_err}")
+  raise RuntimeError(f"Gemini text generation failed: {last_err}")
 
 
-# --- STRICT XML-VALIDATED INLINE SVG HELPERS ---
-def _validate_and_clean_svg(
-    raw_svg: str, default_viewbox: str = "0 0 600 500"
-) -> str | None:
-  if not raw_svg or "<svg" not in raw_svg or "</svg>" not in raw_svg:
+# --- REAL PNG IMAGE GENERATOR (GEMINI PAID -> HF FLUX -> FREE POLLINATIONS) ---
+def _make_white_transparent(img: Image.Image) -> Image.Image:
+  rgba = img.convert("RGBA")
+  arr = np.array(rgba)
+  # Convert near-white background pixels to transparent so animal stickers sit cleanly on cards
+  white_mask = (arr[:, :, 0] > 238) & (arr[:, :, 1] > 238) & (arr[:, :, 2] > 238)
+  arr[white_mask, 3] = 0
+  return Image.fromarray(arr, mode="RGBA")
+
+
+def _convert_to_crisp_coloring_bw(img: Image.Image) -> Image.Image:
+  gray = img.convert("L")
+  # Pure black outlines on pure white background for home printing
+  bw = gray.point(lambda x: 0 if x < 175 else 255)
+  return bw.convert("RGB")
+
+
+def _try_gemini_paid_image(prompt: str) -> Image.Image | None:
+  global _GEMINI_IMAGE_BLOCKED
+  if _GEMINI_IMAGE_BLOCKED:
     return None
-  start = raw_svg.find("<svg")
-  end = raw_svg.rfind("</svg>") + len("</svg>")
-  svg = raw_svg[start:end].strip()
-
-  # Ensure valid XML namespace & viewBox, and strip fixed pixel widths so CSS scales cleanly
-  open_tag = svg.split(">", 1)[0]
-  if "xmlns=" not in open_tag:
-    svg = svg.replace("<svg", '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)"', 1)
-  if "viewBox=" not in open_tag:
-    svg = svg.replace("<svg", f'<svg viewBox="{default_viewbox}"', 1)
-
   try:
-    root = ET.fromstring(svg)
-    # Require at least 4 drawn shapes so empty boxes are rejected
-    if len(list(root.iter())) < 5:
-      return None
-    return svg
-  except ET.ParseError:
+    res = client.models.generate_content(
+        model="gemini-3.1-flash-image",
+        contents=[prompt],
+        config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+    )
+    candidates = res.candidates or []
+    if candidates and candidates[0].content and candidates[0].content.parts:
+      for part in candidates[0].content.parts:
+        if part.inline_data is not None and part.inline_data.data:
+          return Image.open(BytesIO(part.inline_data.data))
+  except Exception as e:
+    err_str = str(e)
+    if "limit: 0" in err_str or "NOT_FOUND" in err_str or "429" in err_str:
+      _GEMINI_IMAGE_BLOCKED = True
+      print(
+          "Gemini image model unavailable on Free Tier; using free PNG"
+          " generator."
+      )
+  return None
+
+
+def _try_huggingface_image(prompt: str) -> Image.Image | None:
+  if not HF_TOKEN:
+    return None
+  url = "[https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell](https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell)"
+  payload = json.dumps({"inputs": prompt}).encode("utf-8")
+  req = urllib.request.Request(
+      url,
+      data=payload,
+      headers={
+          "Authorization": f"Bearer {HF_TOKEN}",
+          "Content-Type": "application/json",
+      },
+      method="POST",
+  )
+  try:
+    with urllib.request.urlopen(req, timeout=45) as resp:
+      return Image.open(BytesIO(resp.read()))
+  except Exception as e:
+    print(f"HF image warning: {e}")
     return None
 
 
-def _builtin_cover_svg(p_color: str, s_color: str, a_color: str) -> str:
-  # Multi-character festive storybook cover scene (Santa, Tree, Snowman, Gifts, Stars)
-  return f"""
-  <svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 680 420" style="width:100%; height:100%;">
-    <defs>
-      <radialGradient id="skyGlow" cx="50%" cy="45%" r="55%">
-        <stop offset="0%" stop-color="#FFFBEB"/>
-        <stop offset="100%" stop-color="#FEF3C7"/>
-      </radialGradient>
-    </defs>
-    <rect x="10" y="10" width="660" height="400" rx="28" fill="url(#skyGlow)" stroke="{a_color}" stroke-width="6"/>
-    <!-- Snow ground -->
-    <path d="M 10 330 Q 180 300 340 330 T 670 325 L 670 382 Q 670 410 642 410 L 38 410 Q 10 410 10 382 Z" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="4"/>
-    <!-- Decorative Stars & Snowflakes -->
-    <circle cx="80" cy="75" r="7" fill="{a_color}"/><circle cx="595" cy="80" r="8" fill="{a_color}"/>
-    <circle cx="145" cy="55" r="5" fill="#93C5FD"/><circle cx="520" cy="60" r="6" fill="#93C5FD"/>
-    <circle cx="240" cy="70" r="5" fill="#93C5FD"/><circle cx="445" cy="65" r="5" fill="#93C5FD"/>
-
-    <!-- Center Decorated Holiday Tree -->
-    <polygon points="340,48 255,165 295,165 225,260 275,260 205,345 475,345 405,260 455,260 385,165 425,165" fill="{s_color}" stroke="#0F172A" stroke-width="6" stroke-linejoin="round"/>
-    <rect x="318" y="345" width="44" height="42" rx="6" fill="#92400E" stroke="#0F172A" stroke-width="5"/>
-    <polygon points="340,18 350,42 376,42 355,57 363,82 340,67 317,82 325,57 304,42 330,42" fill="#FACC15" stroke="#0F172A" stroke-width="4" stroke-linejoin="round"/>
-    <circle cx="315" cy="145" r="11" fill="{p_color}" stroke="#0F172A" stroke-width="3"/>
-    <circle cx="365" cy="185" r="11" fill="#3B82F6" stroke="#0F172A" stroke-width="3"/>
-    <circle cx="290" cy="235" r="12" fill="#FACC15" stroke="#0F172A" stroke-width="3"/>
-    <circle cx="385" cy="245" r="12" fill="{p_color}" stroke="#0F172A" stroke-width="3"/>
-    <circle cx="265" cy="310" r="13" fill="#EC4899" stroke="#0F172A" stroke-width="3"/>
-    <circle cx="410" cy="310" r="13" fill="#3B82F6" stroke="#0F172A" stroke-width="3"/>
-
-    <!-- Left Cute Cheerful Santa Character -->
-    <circle cx="135" cy="285" r="58" fill="{p_color}" stroke="#0F172A" stroke-width="6"/>
-    <rect x="78" y="280" width="114" height="16" fill="#0F172A"/>
-    <rect x="123" y="276" width="24" height="24" rx="4" fill="#FACC15" stroke="#0F172A" stroke-width="4"/>
-    <circle cx="135" cy="205" r="44" fill="#FDBA74" stroke="#0F172A" stroke-width="6"/>
-    <path d="M 92 212 Q 135 278 178 212 Q 158 228 135 222 Q 112 228 92 212 Z" fill="#FFFFFF" stroke="#0F172A" stroke-width="5"/>
-    <circle cx="120" cy="196" r="5" fill="#0F172A"/><circle cx="150" cy="196" r="5" fill="#0F172A"/>
-    <circle cx="135" cy="208" r="7" fill="{p_color}"/>
-    <path d="M 92 182 Q 135 110 185 178 Z" fill="{p_color}" stroke="#0F172A" stroke-width="6" stroke-linejoin="round"/>
-    <rect x="86" y="174" width="98" height="18" rx="9" fill="#FFFFFF" stroke="#0F172A" stroke-width="5"/>
-    <circle cx="190" cy="178" r="13" fill="#FFFFFF" stroke="#0F172A" stroke-width="5"/>
-
-    <!-- Right Cute Smiling Snowman -->
-    <circle cx="545" cy="305" r="54" fill="#FFFFFF" stroke="#0F172A" stroke-width="6"/>
-    <circle cx="545" cy="222" r="40" fill="#FFFFFF" stroke="#0F172A" stroke-width="6"/>
-    <path d="M 508 254 Q 545 268 582 254" stroke="{p_color}" stroke-width="14" stroke-linecap="round" fill="none"/>
-    <rect x="515" y="158" width="60" height="26" rx="4" fill="#1E293B" stroke="#0F172A" stroke-width="5"/>
-    <line x1="500" y1="184" x2="590" y2="184" stroke="#0F172A" stroke-width="7" stroke-linecap="round"/>
-    <circle cx="532" cy="214" r="5" fill="#0F172A"/><circle cx="558" cy="214" r="5" fill="#0F172A"/>
-    <polygon points="545,222 575,229 545,235" fill="#F97316" stroke="#0F172A" stroke-width="3"/>
-    <circle cx="545" cy="292" r="5" fill="#0F172A"/><circle cx="545" cy="316" r="5" fill="#0F172A"/>
-
-    <!-- Wrapped Gift Boxes -->
-    <rect x="215" y="340" width="52" height="46" rx="6" fill="#3B82F6" stroke="#0F172A" stroke-width="5"/>
-    <line x1="241" y1="340" x2="241" y2="386" stroke="#FACC15" stroke-width="7"/>
-    <rect x="415" y="342" width="50" height="44" rx="6" fill="{p_color}" stroke="#0F172A" stroke-width="5"/>
-    <line x1="440" y1="342" x2="440" y2="386" stroke="#FFFFFF" stroke-width="7"/>
-  </svg>
-  """
-
-
-def _builtin_coloring_svgs() -> list[str]:
-  # Rich, multi-part toddler coloring illustrations (thick black outlines, zero gray shading)
-  return [
-      # 1. Cheerful Santa Face
-      """<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 500" style="width:100%;height:100%;">
-        <path d="M 160 210 Q 300 40 460 205 Z" fill="#FFFFFF" stroke="#000" stroke-width="9" stroke-linejoin="round"/>
-        <circle cx="475" cy="205" r="28" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <rect x="145" y="192" width="310" height="42" rx="20" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <circle cx="300" cy="285" r="105" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <path d="M 185 280 Q 170 430 300 455 Q 430 430 415 280 Q 360 325 300 310 Q 240 325 185 280 Z" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <circle cx="262" cy="260" r="12" fill="#000"/><circle cx="338" cy="260" r="12" fill="#000"/>
-        <ellipse cx="300" cy="292" rx="22" ry="16" fill="#FFFFFF" stroke="#000" stroke-width="8"/>
-        <path d="M 272 345 Q 300 375 328 345" fill="none" stroke="#000" stroke-width="8" stroke-linecap="round"/>
-      </svg>""",
-      # 2. Cute Reindeer
-      """<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 500" style="width:100%;height:100%;">
-        <path d="M 230 165 L 195 75 M 212 120 L 175 105 M 220 140 L 250 105" fill="none" stroke="#000" stroke-width="10" stroke-linecap="round"/>
-        <path d="M 370 165 L 405 75 M 388 120 L 425 105 M 380 140 L 350 105" fill="none" stroke="#000" stroke-width="10" stroke-linecap="round"/>
-        <ellipse cx="185" cy="195" rx="42" ry="22" transform="rotate(-25 185 195)" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <ellipse cx="415" cy="195" rx="42" ry="22" transform="rotate(25 415 195)" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <ellipse cx="300" cy="285" rx="115" ry="130" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <ellipse cx="300" cy="335" rx="75" ry="62" fill="#FFFFFF" stroke="#000" stroke-width="8"/>
-        <circle cx="255" cy="245" r="13" fill="#000"/><circle cx="345" cy="245" r="13" fill="#000"/>
-        <ellipse cx="300" cy="308" rx="28" ry="22" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <path d="M 268 355 Q 300 385 332 355" fill="none" stroke="#000" stroke-width="8" stroke-linecap="round"/>
-      </svg>""",
-      # 3. Decorated Holiday Tree
-      """<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 500" style="width:100%;height:100%;">
-        <polygon points="300,25 316,62 356,62 324,85 336,122 300,98 264,122 276,85 244,62 284,62" fill="#FFFFFF" stroke="#000" stroke-width="8" stroke-linejoin="round"/>
-        <polygon points="300,95 195,225 245,225 160,335 220,335 135,425 465,425 380,335 440,335 355,225 405,225" fill="#FFFFFF" stroke="#000" stroke-width="9" stroke-linejoin="round"/>
-        <rect x="265" y="425" width="70" height="55" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <circle cx="275" cy="195" r="18" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="330" cy="210" r="18" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="245" cy="295" r="20" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="350" cy="305" r="20" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="220" cy="385" r="22" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="300" cy="375" r="22" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="380" cy="385" r="22" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-      </svg>""",
-      # 4. Smiling Gingerbread Man
-      """<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 500" style="width:100%;height:100%;">
-        <circle cx="300" cy="130" r="78" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <path d="M 225 195 L 115 215 Q 90 235 115 265 L 215 265 L 205 435 Q 230 465 265 445 L 300 355 L 335 445 Q 370 465 395 435 L 385 265 L 485 265 Q 510 235 485 215 L 375 195 Z" fill="#FFFFFF" stroke="#000" stroke-width="9" stroke-linejoin="round"/>
-        <circle cx="275" cy="115" r="11" fill="#000"/><circle cx="325" cy="115" r="11" fill="#000"/>
-        <path d="M 272 152 Q 300 180 328 152" fill="none" stroke="#000" stroke-width="8" stroke-linecap="round"/>
-        <circle cx="300" cy="245" r="16" fill="#FFFFFF" stroke="#000" stroke-width="8"/>
-        <circle cx="300" cy="300" r="16" fill="#FFFFFF" stroke="#000" stroke-width="8"/>
-      </svg>""",
-      # 5. Jolly Snowman
-      """<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 500" style="width:100%;height:100%;">
-        <circle cx="300" cy="355" r="115" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <circle cx="300" cy="195" r="78" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <rect x="242" y="65" width="116" height="58" rx="6" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <line x1="210" y1="123" x2="390" y2="123" stroke="#000" stroke-width="10" stroke-linecap="round"/>
-        <circle cx="275" cy="178" r="10" fill="#000"/><circle cx="325" cy="178" r="10" fill="#000"/>
-        <polygon points="300,192 365,205 300,216" fill="#FFFFFF" stroke="#000" stroke-width="8" stroke-linejoin="round"/>
-        <path d="M 240 258 Q 300 282 360 258" fill="none" stroke="#000" stroke-width="14" stroke-linecap="round"/>
-        <circle cx="300" cy="325" r="12" fill="#000"/><circle cx="300" cy="368" r="12" fill="#000"/><circle cx="300" cy="410" r="12" fill="#000"/>
-        <line x1="185" y1="320" x2="105" y2="265" stroke="#000" stroke-width="9" stroke-linecap="round"/>
-        <line x1="415" y1="320" x2="495" y2="265" stroke="#000" stroke-width="9" stroke-linecap="round"/>
-      </svg>""",
-      # 6. Toy Train Engine
-      """<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 500" style="width:100%;height:100%;">
-        <rect x="115" y="135" width="155" height="225" rx="12" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <rect x="95" y="110" width="195" height="30" rx="10" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <rect x="145" y="165" width="95" height="75" rx="8" fill="#FFFFFF" stroke="#000" stroke-width="8"/>
-        <rect x="270" y="215" width="205" height="145" rx="14" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <polygon points="385,215 365,145 435,145 415,215" fill="#FFFFFF" stroke="#000" stroke-width="8"/>
-        <circle cx="190" cy="395" r="55" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <circle cx="190" cy="395" r="22" fill="#FFFFFF" stroke="#000" stroke-width="7"/>
-        <circle cx="330" cy="405" r="45" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-        <circle cx="435" cy="405" r="45" fill="#FFFFFF" stroke="#000" stroke-width="9"/>
-      </svg>""",
-  ]
-
-
-# --- SMALL THEMED ICON GENERATOR FOR COUNTING, MATCHING & PATTERNS ---
-def _mini_icon_svg(icon_type: str, color: str, size: int = 54) -> str:
-  icons = {
-      "ornament": (
-          f'<svg width="{size}" height="{size}" viewBox="0 0 60 60"><rect'
-          ' x="23" y="4" width="14" height="10" rx="2" fill="#FACC15"'
-          ' stroke="#0F172A" stroke-width="3"/><circle cx="30" cy="35" r="20"'
-          f' fill="{color}" stroke="#0F172A" stroke-width="3"/><path d="M 13'
-          ' 32 Q 30 40 47 32" stroke="#FFF" stroke-width="3" fill="none"/></svg>'
-      ),
-      "star": (
-          f'<svg width="{size}" height="{size}" viewBox="0 0 60 60"><polygon'
-          ' points="30,5 37,21 55,22 41,34 45,52 30,42 15,52 19,34 5,22 23,21"'
-          f' fill="{color}" stroke="#0F172A" stroke-width="3"'
-          ' stroke-linejoin="round"/></svg>'
-      ),
-      "tree": (
-          f'<svg width="{size}" height="{size}" viewBox="0 0 60 60"><polygon'
-          ' points="30,6 14,28 22,28 10,46 50,46 38,28 46,28"'
-          f' fill="{color}" stroke="#0F172A" stroke-width="3"'
-          ' stroke-linejoin="round"/><rect x="25" y="46" width="10" height="9"'
-          ' fill="#92400E" stroke="#0F172A" stroke-width="2.5"/></svg>'
-      ),
-      "gift": (
-          f'<svg width="{size}" height="{size}" viewBox="0 0 60 60"><rect'
-          f' x="10" y="20" width="40" height="32" rx="4" fill="{color}"'
-          ' stroke="#0F172A" stroke-width="3"/><line x1="30" y1="20" x2="30"'
-          ' y2="52" stroke="#FACC15" stroke-width="5"/><ellipse cx="23" cy="14"'
-          ' rx="8" ry="5" fill="#FACC15" stroke="#0F172A"'
-          ' stroke-width="2.5"/><ellipse cx="37" cy="14" rx="8" ry="5"'
-          ' fill="#FACC15" stroke="#0F172A" stroke-width="2.5"/></svg>'
-      ),
-      "snowman": (
-          f'<svg width="{size}" height="{size}" viewBox="0 0 60 60"><circle'
-          ' cx="30" cy="40" r="15" fill="#FFF" stroke="#0F172A"'
-          ' stroke-width="3"/><circle cx="30" cy="20" r="11" fill="#FFF"'
-          ' stroke="#0F172A" stroke-width="3"/><rect x="21" y="5" width="18"'
-          f' height="7" fill="{color}" stroke="#0F172A"'
-          ' stroke-width="2.5"/><circle cx="27" cy="18" r="2"'
-          ' fill="#0F172A"/><circle cx="33" cy="18" r="2"'
-          ' fill="#0F172A"/></svg>'
-      ),
-      "bell": (
-          f'<svg width="{size}" height="{size}" viewBox="0 0 60 60"><path d="M'
-          ' 30 10 C 18 10 14 22 14 36 L 9 43 L 51 43 L 46 36 C 46 22 42 10 30'
-          f' 10 Z" fill="{color}" stroke="#0F172A" stroke-width="3"'
-          ' stroke-linejoin="round"/><circle cx="30" cy="47" r="5"'
-          ' fill="#F97316" stroke="#0F172A" stroke-width="2.5"/></svg>'
-      ),
-  }
-  return icons.get(icon_type, icons["ornament"])
-
-
-# --- AI PLAN & INLINE SVG ILLUSTRATION GENERATOR ---
-def _generate_theme_plan_sync(
-    theme: str, age_group: str, cache_dir: Path
-) -> dict:
-  plan_cache = cache_dir / "plan.json"
-  if plan_cache.exists():
+def _try_pollinations_image(
+    prompt: str, seed: int, width: int = 768, height: int = 768
+) -> Image.Image | None:
+  encoded = urllib.parse.quote(prompt)
+  url = (
+      f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}"
+      f"?width={width}&height={height}&nologo=true&seed={seed}&model=flux"
+  )
+  req = urllib.request.Request(
+      url,
+      headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+  )
+  for attempt in range(3):
     try:
-      cached = json.loads(plan_cache.read_text(encoding="utf-8"))
+      with urllib.request.urlopen(req, timeout=50) as resp:
+        raw = resp.read()
+        if len(raw) > 2500:
+          return Image.open(BytesIO(raw))
+    except Exception as e:
+      print(f"Pollinations retry {attempt + 1}/3: {e}")
+      time.sleep(2 * (attempt + 1))
+  return None
+
+
+def _generate_animal_png_sync(
+    prompt: str,
+    out_path: Path,
+    seed: int,
+    mode: str = "sticker",  # "cover" | "sticker" | "coloring"
+) -> Path:
+  if out_path.exists() and out_path.stat().st_size > 3000:
+    return out_path
+
+  w, h = (960, 640) if mode == "cover" else (768, 768)
+  img = (
+      _try_gemini_paid_image(prompt)
+      or _try_huggingface_image(prompt)
+      or _try_pollinations_image(prompt, seed=seed, width=w, height=h)
+  )
+
+  if img is not None:
+    if mode == "sticker":
+      processed = _make_white_transparent(img)
+    elif mode == "coloring":
+      processed = _convert_to_crisp_coloring_bw(img)
+    else:
+      processed = img.convert("RGB")
+    processed.save(out_path, format="PNG")
+    return out_path
+
+  # Fallback placeholder only if offline
+  fallback = Image.new("RGB", (w, h), (255, 255, 255))
+  fallback.save(out_path, format="PNG")
+  return out_path
+
+
+# --- 45-ANIMAL CURRICULUM BLUEPRINT ---
+def _ai_generate_animal_blueprint_sync(
+    req: DynamicBookRequest, cache_dir: Path
+) -> dict:
+  bp_path = cache_dir / "animal_blueprint.json"
+  if bp_path.exists():
+    try:
+      data = json.loads(bp_path.read_text(encoding="utf-8"))
       if (
-          len(cached.get("alphabets", [])) >= 26
-          and len(cached.get("coloring_subjects", [])) >= 18
+          len(data.get("alphabets", [])) >= 26
+          and len(data.get("coloring_animals", [])) >= 18
       ):
-        return cached
+        return data
     except Exception:
       pass
 
   prompt = f"""
-    Create a structured JSON plan for a 100-page '{theme}' preschool activity workbook (ages {age_group}).
+    You are a children's book curriculum designer creating a 100-page "{req.theme}" workbook for ages {req.age_group}.
+    Every single page must feature a DIFFERENT animal or creature—never trees, plants, rocks, or inanimate objects!
+
     Return strictly valid JSON with these exact keys:
-    1. "alphabets": Array of 26 objects [{{"letter": "A", "word": "ThemeWordStartingWithA"}}, ... up to Z].
-    2. "coloring_subjects": Array of 18 simple cute {theme}-related objects or characters (1-2 words each, max 13 characters) for toddler coloring pages.
+    1. "book_title": Catchy commercial title (2-4 words, e.g. "DINOSAUR ADVENTURE WORKBOOK").
+    2. "tagline": Short subtitle (max 65 characters).
+    3. "palette": {{"primary": "#...", "secondary": "#...", "accent": "#...", "soft_bg": "#..."}} (rich primary/secondary readable with white text, very light pastel soft_bg).
+    4. "feature_badges": Array of 3 short highlights with emojis (e.g. ["🦕 26 Dino Letters", "🔢 Animal Counting", "🎨 18 Coloring Pages"]).
+    5. "alphabets": Array of 26 objects [{{"letter": "A", "animal": "AnimalStartingWithA"}}, ... up to Z]. Every single item MUST be a real animal or dinosaur starting with that letter (e.g., Allosaurus, Brachiosaurus, Carnotaurus... or Alligator, Bear, Cheetah...).
+    6. "counting_animals": Array of 15 DIFFERENT cute animals/dinosaurs (1-2 words each, e.g. ["Baby T-Rex", "Triceratops", "Stegosaurus", "Pterodactyl", "Brachiosaurus", ...]) for counting pages 1 to 15. No plants or objects!
+    7. "coloring_animals": Array of 18 DIFFERENT adorable animals/dinosaurs with fun action poses (2-3 words each, max 18 chars, e.g. ["Happy T-Rex", "Flying Pterodactyl", "Baby Triceratops", ...]) for full-page coloring.
     """
-  plan = _call_text_json_sync(prompt)
-  if (
-      len(plan.get("alphabets", [])) >= 26
-      and len(plan.get("coloring_subjects", [])) >= 18
-  ):
-    plan_cache.write_text(json.dumps(plan, indent=2), encoding="utf-8")
-  return plan
+  blueprint = _call_gemini_json_sync(prompt)
+  bp_path.write_text(json.dumps(blueprint, indent=2), encoding="utf-8")
+  return blueprint
 
 
-def _generate_coloring_svgs_batch_sync(
-    theme: str,
-    subjects_batch: list[tuple[int, str]],
-    cache_dir: Path,
-) -> dict[int, str]:
-  results: dict[int, str] = {}
-  missing: list[tuple[int, str]] = []
-  fallbacks = _builtin_coloring_svgs()
-
-  for idx, subj in subjects_batch:
-    cached_file = cache_dir / f"item_{idx}.svg"
-    if cached_file.exists():
-      valid = _validate_and_clean_svg(
-          cached_file.read_text(encoding="utf-8"), "0 0 600 500"
-      )
-      if valid:
-        results[idx] = valid
-        continue
-    missing.append((idx, subj))
-
-  if not missing:
-    return results
-
-  items_list_str = json.dumps(
-      [{"id": idx, "subject": subj} for idx, subj in missing]
-  )
-  prompt = f"""
-    You are a children's coloring book vector illustrator. Create cute, recognizable black-and-white coloring page SVG drawings for 3-5 year old toddlers for these '{theme}' subjects:
-    {items_list_str}
-
-    Return strictly valid JSON with key "illustrations", an array of objects:
-    {{"id": <number>, "svg": "<svg xmlns='[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)' viewBox='0 0 600 500'>...</svg>"}}
-
-    Drawing rules:
-    - Use 12 to 22 clean SVG primitives (<circle>, <ellipse>, <rect>, <polygon>, <path>) so each character or object is super cute and recognizable.
-    - Bold black outlines only: stroke="#000000" stroke-width="8" stroke-linecap="round" stroke-linejoin="round".
-    - Use fill="#FFFFFF" for large body/object shapes; fill="#000000" only for small eyes or buttons.
-    - Center inside viewBox="0 0 600 500" (coordinates x: 80..520, y: 40..460).
-    - Strictly NO <text> tags, NO unescaped '&', NO gray shading.
-    """
-
-  try:
-    data = _call_text_json_sync(prompt)
-    svg_map = {
-        int(item["id"]): item.get("svg", "")
-        for item in data.get("illustrations", [])
-        if "id" in item
-    }
-    for idx, _ in missing:
-      cleaned = _validate_and_clean_svg(svg_map.get(idx, ""), "0 0 600 500")
-      if cleaned:
-        (cache_dir / f"item_{idx}.svg").write_text(cleaned, encoding="utf-8")
-        results[idx] = cleaned
-      else:
-        results[idx] = fallbacks[idx % len(fallbacks)]
-  except Exception as e:
-    print(f"Batch SVG fallback triggered: {e}")
-    for idx, _ in missing:
-      results[idx] = fallbacks[idx % len(fallbacks)]
-
-  return results
-
-
-# --- COMMERCIAL HTML TEMPLATE (EXACT 100 PAGES + FANNED STORE MOCKUP) ---
-# Page count: 1 (Cover) + 1 (Belongs To) + 26 (A-Z) + 15 (Counting) + 10 (Matching) + 10 (Patterns) + 10 (Odd-One-Out) + 8 (Paths) + 18 (Coloring) + 1 (Certificate) = 100 PAGES
-HTML_TEMPLATE = """
+# --- SINGLE-PAGE A4 HTML TEMPLATE ---
+SINGLE_PAGE_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
@@ -474,339 +337,294 @@ HTML_TEMPLATE = """
 <link href="[https://fonts.googleapis.com/css2?family=Bubblegum+Sans&family=Codystar&family=Fredoka:wght@500;600;700&display=swap](https://fonts.googleapis.com/css2?family=Bubblegum+Sans&family=Codystar&family=Fredoka:wght@500;600;700&display=swap)" rel="stylesheet">
 <style>
   @page { size: A4; margin: 0; }
-  body { margin: 0; font-family: 'Fredoka', sans-serif; color: #1E293B; background: #fff; }
-  .page {
-    width: 210mm; height: 297mm; padding: 12mm; box-sizing: border-box;
-    page-break-after: always; display: flex; flex-direction: column;
-    justify-content: space-between; position: relative; overflow: hidden;
+  html, body {
+    margin: 0; padding: 0; width: 210mm; height: 297mm;
+    font-family: 'Fredoka', sans-serif; color: #1E293B; overflow: hidden;
     background: #FFFFFF;
   }
-  .page:last-child { page-break-after: auto; }
+  .page-wrap {
+    width: 210mm; height: 297mm; padding: 9mm; box-sizing: border-box;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
   .inner-frame {
-    width: 100%; height: 100%; border: 4px solid {{ p_color }}; border-radius: 22px;
-    padding: 10mm; box-sizing: border-box; display: flex; flex-direction: column;
-    justify-content: space-between; position: relative; background: #FFFDFB;
+    width: 100%; height: 100%; border: 4px solid {{ p.primary }}; border-radius: 22px;
+    padding: 8mm; box-sizing: border-box; display: flex; flex-direction: column;
+    justify-content: space-between; background: {{ p.soft_bg }};
   }
   .top-banner {
-    background: linear-gradient(135deg, {{ p_color }}, {{ s_color }});
-    color: #fff; border-radius: 16px; padding: 10px 18px;
+    background: linear-gradient(135deg, {{ p.primary }}, {{ p.secondary }});
+    color: #fff; border-radius: 14px; padding: 9px 16px;
     display: flex; justify-content: space-between; align-items: center;
-    box-shadow: 0 4px 10px rgba(0,0,0,0.08);
   }
-  .banner-title { font-family: 'Bubblegum Sans', cursive; font-size: 22pt; letter-spacing: 0.5px; }
-  .banner-pill { background: #FFF; color: {{ p_color }}; font-weight: 700; padding: 4px 14px; border-radius: 20px; font-size: 11pt; }
-  .instruction { text-align: center; font-size: 13.5pt; color: #334155; font-weight: 600; margin: 4px 0; }
+  .banner-title { font-family: 'Bubblegum Sans', cursive; font-size: 20pt; }
+  .banner-pill { background: #FFF; color: {{ p.primary }}; font-weight: 700; padding: 4px 14px; border-radius: 20px; font-size: 10.5pt; }
+  .instruction { text-align: center; font-size: 13pt; color: #334155; font-weight: 600; }
   .trace-line {
-    font-family: 'Codystar', cursive; font-size: 46pt; letter-spacing: 12px;
-    text-align: center; border-bottom: 2px dashed #94A3B8; padding: 6px 0; color: #000;
+    font-family: 'Codystar', cursive; font-size: 42pt; letter-spacing: 11px;
+    text-align: center; border-bottom: 2px dashed #94A3B8; padding: 4px 0; color: #000;
     white-space: nowrap;
   }
   .bubble-letter {
-    font-family: 'Bubblegum Sans', cursive; font-size: 86pt; line-height: 1;
-    color: #FFF; -webkit-text-stroke: 4px {{ p_color }};
-    text-shadow: 4px 4px 0px {{ a_color }};
+    font-family: 'Bubblegum Sans', cursive; font-size: 78pt; line-height: 1;
+    color: #FFF; -webkit-text-stroke: 4px {{ p.primary }};
+    text-shadow: 4px 4px 0px {{ p.accent }};
   }
   .card-box {
-    border: 3px solid {{ s_color }}; border-radius: 16px; padding: 10px 14px;
-    background: #F8FAFC; text-align: center;
+    border: 3px solid {{ p.secondary }}; border-radius: 16px; padding: 8px 12px;
+    background: #FFFFFF; text-align: center;
   }
   .hunt-letter {
-    display: inline-block; width: 42px; height: 42px; line-height: 42px;
-    border: 2.5px solid {{ p_color }}; border-radius: 50%; margin: 0 5px;
-    font-size: 19pt; font-weight: 700; background: #fff; color: #1E293B;
+    display: inline-block; width: 40px; height: 40px; line-height: 40px;
+    border: 2.5px solid {{ p.primary }}; border-radius: 50%; margin: 0 4px;
+    font-size: 18pt; font-weight: 700; background: #fff;
   }
   .count-stage {
-    background: #FFF; border: 3px dashed {{ a_color }}; border-radius: 18px;
-    padding: 12px; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;
-    min-height: 58mm; align-items: center;
+    width: 100%; box-sizing: border-box;
+    background: #FFF; border: 3px dashed {{ p.accent }}; border-radius: 18px;
+    padding: 10px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
+    min-height: 54mm; align-items: center;
   }
-  .ten-frame { display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; max-width: 165mm; margin: 0 auto; }
-  .tf-cell { height: 14mm; border: 2.5px solid {{ s_color }}; border-radius: 6px; background: #fff; }
-  .match-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 22mm; }
+  .ten-frame {
+    width: 100%; max-width: 165mm; margin: 0 auto;
+    display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px;
+  }
+  .tf-cell {
+    height: 13mm; border: 2.5px solid {{ p.secondary }}; border-radius: 6px; background: #fff;
+  }
+  .match-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 16mm; }
   .match-card {
-    width: 72px; height: 72px; border: 3px solid {{ p_color }}; border-radius: 16px;
-    display: flex; align-items: center; justify-content: center; background: #fff;
+    width: 82px; height: 82px; border: 3px solid {{ p.primary }}; border-radius: 16px;
+    padding: 6px; box-sizing: border-box; background: #fff;
+    display: flex; align-items: center; justify-content: center;
   }
-  .anchor-dot { width: 16px; height: 16px; border-radius: 50%; background: {{ s_color }}; }
+  .anchor-dot { width: 15px; height: 15px; border-radius: 50%; background: {{ p.secondary }}; }
   .pattern-row {
+    width: 100%; box-sizing: border-box;
     display: flex; justify-content: space-around; align-items: center;
-    background: #fff; border: 2.5px solid #E2E8F0; border-radius: 16px; padding: 12px 16px; margin: 6px 0;
+    background: #fff; border: 2.5px solid #CBD5E1; border-radius: 16px; padding: 8px 12px;
   }
   .mystery-box {
-    width: 62px; height: 62px; border: 3px dashed {{ p_color }}; border-radius: 14px;
+    width: 58px; height: 58px; border: 3px dashed {{ p.primary }}; border-radius: 14px;
     display: flex; align-items: center; justify-content: center;
-    font-size: 26pt; font-weight: 700; color: {{ p_color }}; background: #FEF2F2;
+    font-size: 25pt; font-weight: 700; color: {{ p.primary }}; background: {{ p.soft_bg }};
   }
-  .odd-row { display: flex; justify-content: space-around; align-items: center; margin: 12mm 0; }
+  .odd-row { display: flex; justify-content: space-around; align-items: center; margin: 8mm 0; }
   .odd-card {
-    padding: 14px; border: 3px solid #E2E8F0; border-radius: 18px; background: #fff;
+    width: 102px; height: 102px; padding: 8px; box-sizing: border-box;
+    border: 3px solid #CBD5E1; border-radius: 18px; background: #fff;
+    display: flex; align-items: center; justify-content: center;
   }
   .coloring-stage {
-    width: 158mm; height: 175mm; margin: 0 auto; display: flex;
-    align-items: center; justify-content: center; background: #fff;
+    width: 156mm; height: 168mm; margin: 0 auto; background: #fff;
+    border-radius: 14px; display: flex; align-items: center; justify-content: center;
   }
-  .coloring-stage svg { width: 100%; height: 100%; }
+  .coloring-stage img { max-width: 100%; max-height: 100%; object-fit: contain; }
   .footer { text-align: center; font-size: 9.5pt; color: #64748B; font-weight: 600; }
 </style>
 </head>
 <body>
 
-  <!-- PAGE 1: COMMERCIAL BOOKSTORE COVER -->
-  <div class="page" style="background: linear-gradient(160deg, {{ p_color }} 0%, #991B1B 50%, {{ s_color }} 100%); padding: 11mm;">
-    <div style="width:100%; height:100%; border: 6px dashed #FACC15; border-radius: 26px; background: rgba(255,253,249,0.97); padding: 10mm; box-sizing: border-box; display:flex; flex-direction:column; justify-content:space-between; text-align:center; position:relative;">
-
-      <!-- Gold Starburst Badge -->
-      <div style="position:absolute; top:14mm; right:10mm; width:34mm; height:34mm; background:{{ a_color }}; color:#fff; border-radius:50%; border:4px solid #fff; box-shadow:0 6px 15px rgba(0,0,0,0.2); display:flex; flex-direction:column; justify-content:center; align-items:center; transform:rotate(12deg);">
-        <span style="font-size:21pt; font-weight:700; line-height:1;">100</span>
-        <span style="font-size:9pt; font-weight:700; letter-spacing:1px;">PAGES</span>
+{% if page.kind == 'cover' %}
+  <div class="page-wrap" style="background: linear-gradient(155deg, {{ p.primary }} 0%, {{ p.secondary }} 100%);">
+    <div style="width:100%; height:100%; border: 6px dashed {{ p.accent }}; border-radius: 26px; background: #FFFDF9; padding: 9mm; box-sizing: border-box; display:flex; flex-direction:column; justify-content:space-between; text-align:center; position:relative;">
+      <div style="position:absolute; top:11mm; right:8mm; width:32mm; height:32mm; background:{{ p.accent }}; color:#fff; border-radius:50%; border:4px solid #fff; box-shadow:0 6px 14px rgba(0,0,0,0.2); display:flex; flex-direction:column; justify-content:center; align-items:center; transform:rotate(12deg);">
+        <span style="font-size:20pt; font-weight:700; line-height:1;">{{ total_pages }}</span>
+        <span style="font-size:8.5pt; font-weight:700; letter-spacing:1px;">PAGES</span>
       </div>
-
       <div>
-        <span style="background:{{ s_color }}; color:#fff; padding:6px 20px; border-radius:24px; font-size:12pt; font-weight:700; letter-spacing:1.5px;">
-          AGES {{ age_group }} • TODDLER & PRESCHOOL EDITION
+        <span style="background:{{ p.secondary }}; color:#fff; padding:6px 20px; border-radius:24px; font-size:11.5pt; font-weight:700; letter-spacing:1.2px;">
+          AGES {{ age_group }} • PRINTABLE EDITION
         </span>
-        <h1 style="font-family:'Bubblegum Sans', cursive; font-size:42pt; color:{{ p_color }}; margin: 5mm 0 2mm 0; line-height:1.05; text-shadow: 3px 3px 0px #FDE68A;">
-          {{ theme.upper() }}<br>ACTIVITY WORKBOOK
+        <h1 style="font-family:'Bubblegum Sans', cursive; font-size:36pt; color:{{ p.primary }}; margin: 4mm 0 2mm 0; line-height:1.05; text-shadow: 3px 3px 0px #FDE68A;">
+          {{ book_title.upper() }}
         </h1>
-        <p style="font-size:14pt; color:{{ s_color }}; font-weight:700; margin:0;">
-          A–Z Tracing • Counting • Matching • Patterns • Logic & Coloring
-        </p>
+        <p style="font-size:13pt; color:{{ p.secondary }}; font-weight:700; margin:0;">{{ tagline }}</p>
       </div>
-
-      <!-- Inline Multi-Character Cover Illustration (Never Breaks) -->
-      <div style="width:166mm; height:105mm; margin: 2mm auto;">
-        {{ cover_svg | safe }}
+      <div style="width:166mm; height:112mm; margin: 2mm auto; border-radius:20px; overflow:hidden; border:5px solid {{ p.accent }}; box-shadow:0 10px 24px rgba(0,0,0,0.16);">
+        <img src="{{ page.cover_uri }}" style="width:100%; height:100%; object-fit:cover;">
       </div>
-
-      <!-- Feature Highlights Strip -->
-      <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin: 2mm 0;">
-        <div style="background:#FEF2F2; border:2px solid {{ p_color }}; border-radius:12px; padding:8px; font-size:11pt; font-weight:700; color:{{ p_color }};">✏️ Early Handwriting</div>
-        <div style="background:#F0FDF4; border:2px solid {{ s_color }}; border-radius:12px; padding:8px; font-size:11pt; font-weight:700; color:{{ s_color }};">🔢 Counting & Logic</div>
-        <div style="background:#FFFBEB; border:2px solid {{ a_color }}; border-radius:12px; padding:8px; font-size:11pt; font-weight:700; color:#B45309;">🎨 Bold Coloring Art</div>
+      <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px;">
+        {% for badge in feature_badges %}
+        <div style="background:{{ p.soft_bg }}; border:2px solid {{ p.primary }}; border-radius:12px; padding:8px; font-size:10.5pt; font-weight:700; color:#1E293B;">{{ badge }}</div>
+        {% endfor %}
       </div>
-
-      <div style="background:{{ s_color }}; color:#fff; padding:11px; border-radius:14px; font-size:13pt; font-weight:700; letter-spacing:0.5px;">
-        Instant Printable A4 PDF • Print Unlimited Copies for Home or Classroom
+      <div style="background:{{ p.secondary }}; color:#fff; padding:10px; border-radius:14px; font-size:12.5pt; font-weight:700;">
+        Instant Digital A4 Download • Print Unlimited Copies at Home
       </div>
     </div>
   </div>
 
-  <!-- PAGE 2: THIS BOOK BELONGS TO -->
-  <div class="page">
-    <div class="inner-frame" style="text-align:center; border-color:{{ s_color }};">
-      <div class="top-banner">
-        <span class="banner-title">Welcome Little Learner!</span>
-        <span class="banner-pill">PAGE 2</span>
-      </div>
+{% elif page.kind == 'welcome' %}
+  <div class="page-wrap">
+    <div class="inner-frame" style="text-align:center;">
+      <div class="top-banner"><span class="banner-title">Welcome Little Explorer!</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
       <div style="margin:auto 0;">
-        <div style="margin-bottom:6mm;">{{ welcome_icon | safe }}</div>
-        <h2 style="font-family:'Bubblegum Sans', cursive; font-size:30pt; color:{{ p_color }}; margin:0 0 8mm 0;">This {{ theme }} Workbook Belongs To:</h2>
-        <div style="border-bottom:4px dashed {{ p_color }}; width:145mm; height:16mm; margin:0 auto 12mm auto;"></div>
-        <div style="display:flex; justify-content:space-around; font-size:16pt; color:#334155; font-weight:700;">
-          <div>My Age: __________</div>
-          <div>Favorite Color: ______________</div>
+        <img src="{{ page.animal_uri }}" style="width:155px; height:155px; object-fit:contain; margin:0 auto 4mm auto;">
+        <h2 style="font-family:'Bubblegum Sans', cursive; font-size:30pt; color:{{ p.primary }}; margin:0 0 8mm 0;">This {{ theme }} Book Belongs To:</h2>
+        <div style="border-bottom:4px dashed {{ p.primary }}; width:145mm; height:16mm; margin:0 auto 12mm auto;"></div>
+        <div style="display:flex; justify-content:space-around; font-size:16pt; font-weight:700;">
+          <div>My Age: __________</div><div>Favorite Animal: ______________</div>
         </div>
       </div>
-      <div class="card-box" style="font-size:13pt; color:{{ s_color }}; font-weight:700;">
-        Tip for Parents: Print pages individually as your child masters each skill!
+      <div class="card-box" style="font-size:12.5pt; color:{{ p.secondary }}; font-weight:700;">
+        Pro Tip: Print extra copies of favorite animal pages anytime!
       </div>
     </div>
   </div>
 
-  <!-- PAGES 3-28: A-Z BUBBLE TRACING + LETTER HUNT (26 PAGES) -->
-  {% for item in alphabets %}
-  <div class="page">
+{% elif page.kind == 'alphabet' %}
+  <div class="page-wrap">
     <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">{{ item.letter }} is for {{ item.word }}</span>
-        <span class="banner-pill">ALPHABET {{ loop.index }}/26</span>
+      <div class="top-banner"><span class="banner-title">{{ page.letter }} is for {{ page.animal }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div style="display:flex; justify-content:center; align-items:center; gap:24px;">
+        <div class="bubble-letter">{{ page.letter }} {{ page.letter.lower() }}</div>
+        <img src="{{ page.animal_uri }}" style="width:118px; height:118px; object-fit:contain;">
       </div>
-      <div style="display:flex; justify-content:center; align-items:center; gap:24px; margin:2mm 0;">
-        <div class="bubble-letter">{{ item.letter }} {{ item.letter.lower() }}</div>
-        <div>{{ item.badge_svg | safe }}</div>
-      </div>
-      <div class="instruction">Trace the uppercase and lowercase letters carefully:</div>
+      <div class="instruction">Trace the uppercase and lowercase letters:</div>
       {% for _ in range(3) %}
-      <div class="trace-line">{{ item.letter }}{{ item.letter.lower() }} {{ item.letter }}{{ item.letter.lower() }} {{ item.letter }}{{ item.letter.lower() }}</div>
+      <div class="trace-line">{{ page.letter }}{{ page.letter.lower() }} {{ page.letter }}{{ page.letter.lower() }} {{ page.letter }}{{ page.letter.lower() }}</div>
       {% endfor %}
       <div class="card-box">
-        <div style="font-size:13pt; margin-bottom:8px;">Letter Detective: Find and circle every <b>"{{ item.letter }}"</b>!</div>
-        {% for h in item.hunt %}
-        <span class="hunt-letter">{{ h }}</span>
+        <div style="font-size:12.5pt; margin-bottom:6px;">Letter Hunt: Find and circle every <b>"{{ page.letter }}"</b>!</div>
+        {% for h in page.hunt %}<span class="hunt-letter">{{ h }}</span>{% endfor %}
+      </div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
+    </div>
+  </div>
+
+{% elif page.kind == 'counting' %}
+  <div class="page-wrap">
+    <div class="inner-frame">
+      <div class="top-banner"><span class="banner-title">Count {{ page.animal_label }}: Number {{ page.count_val }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div class="instruction">1. Point and count the <b>{{ page.animal_label }}</b> aloud:</div>
+      <div class="count-stage">
+        {% for _ in range(page.count_val) %}
+        <img src="{{ page.animal_uri }}" style="width:{{ page.icon_px }}px; height:{{ page.icon_px }}px; object-fit:contain;">
         {% endfor %}
       </div>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
+      <div class="instruction">2. Color exactly <b>{{ page.count_val }}</b> boxes in the ten-frames:</div>
+      <div class="ten-frame">{% for _ in range(20) %}<div class="tf-cell"></div>{% endfor %}</div>
+      <div class="instruction">3. Trace the number {{ page.count_val }}:</div>
+      <div class="trace-line">{{ page.count_val }}  {{ page.count_val }}  {{ page.count_val }}  {{ page.count_val }}</div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
     </div>
   </div>
-  {% endfor %}
 
-  <!-- PAGES 29-43: 1-15 THEMED ICON COUNTING & TEN-FRAMES (15 PAGES) -->
-  {% for c_item in counting_pages %}
-  <div class="page">
+{% elif page.kind == 'matching' %}
+  <div class="page-wrap">
     <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">Count & Color: Number {{ c_item.num }}</span>
-        <span class="banner-pill">MATH {{ loop.index }}/15</span>
-      </div>
-      <div class="instruction">1. Point and count the {{ theme }} pictures aloud:</div>
-      <div class="count-stage">
-        {% for _ in range(c_item.num) %}{{ c_item.icon_svg | safe }}{% endfor %}
-      </div>
-      <div class="instruction">2. Color exactly <b>{{ c_item.num }}</b> boxes in the counting frame:</div>
-      <div class="ten-frame">
-        {% for _ in range(20) %}<div class="tf-cell"></div>{% endfor %}
-      </div>
-      <div class="instruction">3. Trace the number {{ c_item.num }}:</div>
-      <div class="trace-line">{{ c_item.num }}  {{ c_item.num }}  {{ c_item.num }}  {{ c_item.num }}</div>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
-    </div>
-  </div>
-  {% endfor %}
-
-  <!-- PAGES 44-53: VISUAL LINE MATCHING PUZZLES (10 PAGES) -->
-  {% for m_page in matching_pages %}
-  <div class="page">
-    <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">Picture Match-Up #{{ m_page.num }}</span>
-        <span class="banner-pill">MATCHING {{ loop.index }}/10</span>
-      </div>
-      <div class="instruction">Draw a line from each picture on the left to its matching twin on the right!</div>
-      <div style="display:flex; flex-direction:column; justify-content:space-around; flex:1; margin:4mm 0;">
-        {% for pair in m_page.rows %}
+      <div class="top-banner"><span class="banner-title">Animal Match-Up #{{ page.idx }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div class="instruction">Draw a line from each animal on the left to its matching twin on the right!</div>
+      <div style="display:flex; flex-direction:column; justify-content:space-around; flex:1; margin:3mm 0;">
+        {% for pair in page.pairs %}
         <div class="match-row">
-          <div class="match-card">{{ pair.left_svg | safe }}</div>
+          <div class="match-card"><img src="{{ pair.left }}" style="width:66px; height:66px; object-fit:contain;"></div>
           <div class="anchor-dot"></div>
-          <div style="width:45mm; border-bottom: 2px dotted #CBD5E1;"></div>
+          <div style="width:45mm; border-bottom:2px dotted #CBD5E1;"></div>
           <div class="anchor-dot"></div>
-          <div class="match-card">{{ pair.right_svg | safe }}</div>
+          <div class="match-card"><img src="{{ pair.right }}" style="width:66px; height:66px; object-fit:contain;"></div>
         </div>
         {% endfor %}
       </div>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
     </div>
   </div>
-  {% endfor %}
 
-  <!-- PAGES 54-63: "WHAT COMES NEXT?" PATTERN COMPLETION (10 PAGES) -->
-  {% for pat in pattern_pages %}
-  <div class="page">
+{% elif page.kind == 'pattern' %}
+  <div class="page-wrap">
     <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">What Comes Next? #{{ pat.num }}</span>
-        <span class="banner-pill">PATTERNS {{ loop.index }}/10</span>
-      </div>
-      <div class="instruction">Look at each pattern row. Draw or color what belongs in the <b>?</b> box!</div>
-      <div style="display:flex; flex-direction:column; justify-content:space-around; flex:1; margin:4mm 0;">
-        {% for seq in pat.sequences %}
+      <div class="top-banner"><span class="banner-title">Animal Patterns #{{ page.idx }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div class="instruction">Look at each animal row and draw what comes next in the <b>?</b> box!</div>
+      <div style="display:flex; flex-direction:column; justify-content:space-around; flex:1; margin:3mm 0;">
+        {% for seq in page.sequences %}
         <div class="pattern-row">
-          {% for icon_html in seq %}
-          <div>{{ icon_html | safe }}</div>
-          {% endfor %}
+          {% for u in seq %}<img src="{{ u }}" style="width:58px; height:58px; object-fit:contain;">{% endfor %}
           <div class="mystery-box">?</div>
         </div>
         {% endfor %}
       </div>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
     </div>
   </div>
-  {% endfor %}
 
-  <!-- PAGES 64-73: ODD-ONE-OUT VISUAL LOGIC PUZZLES (10 PAGES) -->
-  {% for p in odd_one_out %}
-  <div class="page">
+{% elif page.kind == 'odd_one_out' %}
+  <div class="page-wrap">
     <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">Spot the Odd One Out #{{ p.num }}</span>
-        <span class="banner-pill">LOGIC {{ loop.index }}/10</span>
-      </div>
-      <div class="instruction">Look closely at both rows. Circle the one picture in each row that is different!</div>
-      {% for row_icons in p['rows'] %}
+      <div class="top-banner"><span class="banner-title">Spot the Odd Animal Out #{{ page.idx }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div class="instruction">Circle the one animal in each row that is different from the rest!</div>
+      {% for row in page['rows'] %}
       <div class="odd-row">
-        {% for ic in row_icons %}
-        <div class="odd-card">{{ ic | safe }}</div>
-        {% endfor %}
+        {% for u in row %}<div class="odd-card"><img src="{{ u }}" style="width:82px; height:82px; object-fit:contain;"></div>{% endfor %}
       </div>
       {% endfor %}
-      <div class="card-box" style="font-size:13pt;">Bonus Challenge: Tell a grown-up <i>why</i> each circled picture is different!</div>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
+      <div class="card-box" style="font-size:12.5pt;">Brain Bonus: Name all the animals you see on this page!</div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
     </div>
   </div>
-  {% endfor %}
 
-  <!-- PAGES 74-81: SCISSOR & PENCIL CONTROL PATHS (8 PAGES) -->
-  {% for m in range(1, 9) %}
-  <div class="page">
+{% elif page.kind == 'paths' %}
+  <div class="page-wrap">
     <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">Pencil & Scissor Paths #{{ m }}</span>
-        <span class="banner-pill">MOTOR SKILLS {{ m }}/8</span>
-      </div>
-      <div class="instruction">Trace carefully along the dotted paths—or practice cutting with safety scissors!</div>
-      <svg width="100%" height="580" viewBox="0 0 600 580">
-        {% for row in range(4) %}
-        {% if (m + row) % 3 == 0 %}
-        <path d="M 55 {{ 80 + row*130 }} L 180 {{ 35 + row*130 }} L 305 {{ 125 + row*130 }} L 430 {{ 35 + row*130 }} L 545 {{ 80 + row*130 }}"
-              stroke="#334155" stroke-width="5" stroke-dasharray="12,10" fill="none" stroke-linejoin="round"/>
-        {% elif (m + row) % 3 == 1 %}
-        <path d="M 55 {{ 80 + row*130 }} Q 180 {{ 10 + row*130 }}, 300 {{ 80 + row*130 }} T 545 {{ 80 + row*130 }}"
-              stroke="#334155" stroke-width="5" stroke-dasharray="12,10" fill="none"/>
-        {% else %}
-        <path d="M 55 {{ 80 + row*130 }} C 160 {{ 10 + row*130 }}, 220 {{ 150 + row*130 }}, 300 {{ 80 + row*130 }} S 440 {{ 10 + row*130 }}, 545 {{ 80 + row*130 }}"
-              stroke="#334155" stroke-width="5" stroke-dasharray="12,10" fill="none"/>
-        {% endif %}
-        <circle cx="42" cy="{{ 80 + row*130 }}" r="18" fill="{{ p_color }}"/>
-        <polygon points="560,{{ 62 + row*130 }} 566,{{ 75 + row*130 }} 580,{{ 75 + row*130 }} 569,{{ 84 + row*130 }} 573,{{ 98 + row*130 }} 560,{{ 89 + row*130 }} 547,{{ 98 + row*130 }} 551,{{ 84 + row*130 }} 540,{{ 75 + row*130 }} 554,{{ 75 + row*130 }}" fill="{{ a_color }}"/>
+      <div class="top-banner"><span class="banner-title">Animal Trail Paths #{{ page.idx }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div class="instruction">Help each animal follow the dotted trail from left to right!</div>
+      <div style="display:flex; flex-direction:column; justify-content:space-around; flex:1; margin:3mm 0;">
+        {% for trail in page.trails %}
+        <div style="display:flex; align-items:center; justify-content:space-between; padding:0 4mm;">
+          <img src="{{ trail.animal_uri }}" style="width:74px; height:74px; object-fit:contain;">
+          <svg width="430" height="80" viewBox="0 0 430 80">
+            {% if trail.style == 0 %}
+            <path d="M 10 40 L 115 12 L 215 68 L 315 12 L 420 40" stroke="#334155" stroke-width="5" stroke-dasharray="11,9" fill="none" stroke-linejoin="round"/>
+            {% elif trail.style == 1 %}
+            <path d="M 10 40 Q 115 -5, 215 40 T 420 40" stroke="#334155" stroke-width="5" stroke-dasharray="11,9" fill="none"/>
+            {% else %}
+            <path d="M 10 40 C 105 -10, 145 90, 215 40 S 325 -10, 420 40" stroke="#334155" stroke-width="5" stroke-dasharray="11,9" fill="none"/>
+            {% endif %}
+          </svg>
+          <div style="width:36px; height:36px; border-radius:50%; background:{{ p.accent }}; color:#fff; display:flex; align-items:center; justify-content:center; font-size:18pt; font-weight:700;">★</div>
+        </div>
         {% endfor %}
-      </svg>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
-    </div>
-  </div>
-  {% endfor %}
-
-  <!-- PAGES 82-99: FULL-PAGE COLORING + WORD TRACING (18 PAGES) -->
-  {% for c in coloring_pages %}
-  <div class="page">
-    <div class="inner-frame">
-      <div class="top-banner">
-        <span class="banner-title">Color & Spell: {{ c.name }}</span>
-        <span class="banner-pill">COLORING {{ loop.index }}/18</span>
       </div>
-      <div class="coloring-stage">{{ c.svg | safe }}</div>
-      <div class="trace-line" style="font-size:{{ '26pt' if c.name|length > 11 else '38pt' }}; letter-spacing:{{ '6px' if c.name|length > 11 else '12px' }}; border-top:2px dashed #94A3B8;">{{ c.name }}</div>
-      <div class="footer">{{ theme }} Preschool Activity Pack • Ages {{ age_group }}</div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
     </div>
   </div>
-  {% endfor %}
 
-  <!-- PAGE 100: OFFICIAL COMPLETION CERTIFICATE (1 PAGE) -->
-  <div class="page" style="background: linear-gradient(135deg, #FFFBEB, #FEF2F2);">
-    <div class="inner-frame" style="border: 8px double {{ p_color }}; text-align:center; background:#FFFDF9;">
+{% elif page.kind == 'coloring' %}
+  <div class="page-wrap">
+    <div class="inner-frame" style="background:#FFFFFF;">
+      <div class="top-banner"><span class="banner-title">Color & Spell: {{ page.subject }}</span><span class="banner-pill">PAGE {{ page.num }}</span></div>
+      <div class="coloring-stage"><img src="{{ page.coloring_uri }}"></div>
+      <div class="trace-line" style="font-size:{{ '23pt' if page.subject|length > 12 else '34pt' }}; letter-spacing:{{ '5px' if page.subject|length > 12 else '10px' }}; border-top:2px dashed #94A3B8;">{{ page.subject }}</div>
+      <div class="footer">{{ book_title }} • Ages {{ age_group }}</div>
+    </div>
+  </div>
+
+{% elif page.kind == 'certificate' %}
+  <div class="page-wrap" style="background:{{ p.soft_bg }};">
+    <div class="inner-frame" style="border: 8px double {{ p.primary }}; text-align:center; background:#FFFDF9;">
       <div>
-        <span style="background:{{ a_color }}; color:#fff; padding:6px 20px; border-radius:20px; font-size:12pt; font-weight:700;">OFFICIAL AWARD</span>
-        <h1 style="font-family:'Bubblegum Sans', cursive; font-size:38pt; color:{{ p_color }}; margin:6mm 0 2mm 0;">SUPER STAR CERTIFICATE</h1>
-        <p style="font-size:15pt; color:{{ s_color }}; font-weight:700; margin:0;">Certificate of Preschool Achievement</p>
+        <span style="background:{{ p.accent }}; color:#fff; padding:6px 20px; border-radius:20px; font-size:12pt; font-weight:700;">OFFICIAL AWARD</span>
+        <h1 style="font-family:'Bubblegum Sans', cursive; font-size:36pt; color:{{ p.primary }}; margin:5mm 0 2mm 0;">SUPER STAR CERTIFICATE</h1>
+        <p style="font-size:14.5pt; color:{{ p.secondary }}; font-weight:700; margin:0;">Certificate of Preschool Achievement</p>
       </div>
       <div>
-        <p style="font-size:15pt; color:#475569;">This certificate is proudly awarded to</p>
-        <div style="border-bottom:4px solid #1E293B; width:145mm; margin:14mm auto 6mm auto; height:12mm;"></div>
-        <p style="font-size:15pt; line-height:1.5;">for completing all <b>100 pages</b> of the<br><b style="color:{{ p_color }}; font-size:18pt;">{{ theme }} Preschool Activity Workbook!</b></p>
-        <div style="font-size:52pt; color:{{ a_color }}; margin:8mm 0; letter-spacing:8px;">★ ★ ★ ★ ★</div>
+        <img src="{{ page.animal_uri }}" style="width:120px; height:120px; object-fit:contain; margin:0 auto 4mm auto;">
+        <p style="font-size:14.5pt; margin:4px 0;">This certificate is proudly awarded to</p>
+        <div style="border-bottom:4px solid #1E293B; width:145mm; margin:10mm auto 5mm auto; height:10mm;"></div>
+        <p style="font-size:14.5pt; line-height:1.45;">for completing all <b>{{ total_pages }} pages</b> of the<br><b style="color:{{ p.primary }}; font-size:17pt;">{{ book_title }}!</b></p>
+        <div style="font-size:44pt; color:{{ p.accent }}; margin:4mm 0; letter-spacing:8px;">★ ★ ★ ★ ★</div>
       </div>
-      <div style="display:flex; justify-content:space-around; margin-bottom:6mm; font-size:13pt; font-weight:700;">
-        <div>Date: _____________________</div>
-        <div>Parent / Teacher: _____________________</div>
+      <div style="display:flex; justify-content:space-around; margin-bottom:4mm; font-size:12.5pt; font-weight:700;">
+        <div>Date: _____________________</div><div>Parent / Teacher: _____________________</div>
       </div>
     </div>
   </div>
+{% endif %}
 
 </body>
 </html>
 """
 
-
-# --- FANNED ETSY-STYLE STORE PROMO MOCKUP GENERATOR ---
-MOCKUP_TEMPLATE = """
+MOCKUP_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
@@ -815,43 +633,32 @@ MOCKUP_TEMPLATE = """
 <style>
   body {
     margin: 0; width: 1600px; height: 2000px;
-    background: linear-gradient(145deg, {{ p_color }} 0%, #7F1D1D 48%, {{ s_color }} 100%);
+    background: linear-gradient(145deg, {{ p.primary }} 0%, {{ p.secondary }} 100%);
     font-family: 'Fredoka', sans-serif; display: flex; flex-direction: column;
     align-items: center; justify-content: space-between; padding: 65px; box-sizing: border-box;
     overflow: hidden;
   }
   .headline-card {
-    background: #FFFDF9; border: 6px dashed {{ a_color }}; border-radius: 32px;
+    background: #FFFDF9; border: 6px dashed {{ p.accent }}; border-radius: 32px;
     padding: 32px 54px; text-align: center; box-shadow: 0 20px 45px rgba(0,0,0,0.3);
     width: 100%; box-sizing: border-box;
   }
-  .grid-showcase {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 36px;
-    width: 100%; margin: auto 0;
-  }
-  .sheet {
-    background: #fff; padding: 12px; border-radius: 18px;
-    box-shadow: 0 22px 40px rgba(0,0,0,0.38); border: 4px solid #fff;
-  }
+  .grid-showcase { display: grid; grid-template-columns: repeat(3, 1fr); gap: 36px; width: 100%; margin: auto 0; }
+  .sheet { background: #fff; padding: 12px; border-radius: 18px; box-shadow: 0 22px 40px rgba(0,0,0,0.38); }
   .sheet img { width: 100%; display: block; border-radius: 10px; }
-  .s1 { transform: rotate(-3deg); }
-  .s2 { transform: translateY(-14px); }
-  .s3 { transform: rotate(3deg); }
-  .s4 { transform: rotate(2.5deg); }
-  .s5 { transform: translateY(10px); }
-  .s6 { transform: rotate(-2.5deg); }
+  .s1 { transform: rotate(-3deg); } .s2 { transform: translateY(-14px); } .s3 { transform: rotate(3deg); }
+  .s4 { transform: rotate(2.5deg); } .s5 { transform: translateY(10px); } .s6 { transform: rotate(-2.5deg); }
   .bottom-strip {
-    background: {{ a_color }}; color: #fff; font-size: 32px; font-weight: 700;
+    background: {{ p.accent }}; color: #fff; font-size: 30px; font-weight: 700;
     padding: 22px 48px; border-radius: 50px; box-shadow: 0 12px 30px rgba(0,0,0,0.28);
-    letter-spacing: 1px;
   }
 </style>
 </head>
 <body>
   <div class="headline-card">
-    <div style="font-size:26px; font-weight:700; color:{{ s_color }}; letter-spacing:2px;">LOOK INSIDE • INSTANT DIGITAL DOWNLOAD</div>
-    <div style="font-family:'Bubblegum Sans', cursive; font-size:74px; color:{{ p_color }}; line-height:1.05; margin-top:8px;">
-      100 FUN {{ theme.upper() }} WORKSHEETS
+    <div style="font-size:26px; font-weight:700; color:{{ p.secondary }}; letter-spacing:2px;">LOOK INSIDE • INSTANT DIGITAL DOWNLOAD</div>
+    <div style="font-family:'Bubblegum Sans', cursive; font-size:68px; color:{{ p.primary }}; line-height:1.05; margin-top:8px;">
+      {{ total_pages }} FUN {{ theme.upper() }} WORKSHEETS
     </div>
   </div>
   <div class="grid-showcase">
@@ -860,221 +667,494 @@ MOCKUP_TEMPLATE = """
     {% endfor %}
   </div>
   <div class="bottom-strip">
-    A–Z TRACING • COUNTING • MATCHING • PATTERNS • LOGIC • COLORING
+    45+ DIFFERENT ANIMALS • TRACING • COUNTING • MATCHING • LOGIC • COLORING
   </div>
 </body>
 </html>
 """
 
 
-def _render_pdf_and_store_assets_sync(
-    html_uri: str,
-    full_pdf_path: Path,
-    job_dir: Path,
-    req: BookRequest,
+# --- VIDEO, INDIVIDUAL A4 PDF RENDERING & PYPDF MERGING ---
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+  h = hex_color.lstrip("#")
+  if len(h) != 6:
+    return (30, 41, 59)
+  return tuple(int(h[i : i + 2], 16) for i in (0, 2, 4))
+
+
+def _build_promo_video_sync(
+    video_path: Path,
+    slide_specs: list[tuple[Path, str]],
+    palette: dict,
+    book_title: str,
 ):
+  W, H = 720, 1280
+  fps = 24
+  c_pri = _hex_to_rgb(palette["primary"])
+  c_sec = _hex_to_rgb(palette["secondary"])
+  c_acc = _hex_to_rgb(palette["accent"])
+
+  grad = np.zeros((H, W, 3), dtype=np.uint8)
+  for y in range(H):
+    t = y / (H - 1)
+    grad[y, :] = [
+        int(c_pri[0] * (1 - t) + c_sec[0] * t),
+        int(c_pri[1] * (1 - t) + c_sec[1] * t),
+        int(c_pri[2] * (1 - t) + c_sec[2] * t),
+    ]
+  bg_img = Image.fromarray(grad, mode="RGB")
+
+  try:
+    font_lg = ImageFont.truetype("arialbd.ttf", 36)
+    font_sm = ImageFont.truetype("arialbd.ttf", 25)
+  except Exception:
+    font_lg = ImageFont.load_default()
+    font_sm = ImageFont.load_default()
+
+  writer = imageio.get_writer(
+      str(video_path),
+      fps=fps,
+      codec="libx264",
+      pixelformat="yuv420p",
+      quality=7,
+  )
+
+  for slide_idx, (img_path, caption) in enumerate(slide_specs):
+    if not img_path.exists():
+      continue
+    card_src = Image.open(img_path).convert("RGB")
+    frames_count = 48 if slide_idx in (0, len(slide_specs) - 1) else 32
+
+    for f_i in range(frames_count):
+      progress = f_i / max(1, frames_count - 1)
+      scale = 0.94 + 0.06 * progress
+      target_w = int(600 * scale)
+      target_h = int(target_w * (card_src.height / card_src.width))
+      if target_h > 920:
+        target_h = 920
+        target_w = int(target_h * (card_src.width / card_src.height))
+
+      resized = card_src.resize((target_w, target_h), Image.Resampling.LANCZOS)
+      frame = bg_img.copy()
+      draw = ImageDraw.Draw(frame)
+
+      draw.rounded_rectangle(
+          [45, 45, W - 45, 135],
+          radius=28,
+          fill=(255, 253, 249),
+          outline=c_acc,
+          width=5,
+      )
+      draw.text(
+          (W // 2, 90),
+          book_title[:32].upper(),
+          fill=c_pri,
+          font=font_lg,
+          anchor="mm",
+      )
+
+      cx = (W - target_w) // 2
+      cy = (H - target_h) // 2 + 10
+      draw.rounded_rectangle(
+          [cx - 12, cy - 12, cx + target_w + 12, cy + target_h + 12],
+          radius=20,
+          fill=(255, 255, 255),
+      )
+      frame.paste(resized, (cx, cy))
+
+      draw.rounded_rectangle(
+          [55, H - 140, W - 55, H - 60], radius=36, fill=c_acc
+      )
+      draw.text(
+          (W // 2, H - 100),
+          caption.upper(),
+          fill=(255, 255, 255),
+          font=font_sm,
+          anchor="mm",
+      )
+      writer.append_data(np.array(frame))
+
+  writer.close()
+
+
+def _render_individual_pdfs_and_merge_sync(
+    pages_data: list[dict],
+    blueprint: dict,
+    req: DynamicBookRequest,
+    job_dir: Path,
+    job_id: str,
+):
+  pages_dir = job_dir / "pages"
+  previews_dir = job_dir / "previews"
+  pages_dir.mkdir(exist_ok=True)
+  previews_dir.mkdir(exist_ok=True)
+
+  tpl = Template(SINGLE_PAGE_HTML)
+  book_title = req.book_title or blueprint.get(
+      "book_title", f"{req.theme} Activity Workbook"
+  )
+  tagline = blueprint.get(
+      "tagline", "Tracing • Counting • Matching • Logic & Coloring"
+  )
+  feature_badges = blueprint.get(
+      "feature_badges",
+      ["🦕 26 Animal Letters", "🔢 Animal Counting", "🎨 Bold Coloring"],
+  )
+  palette = blueprint["palette"]
+
+  individual_pdfs: list[Path] = []
+  preview_map: dict[str, Path] = {}
+
   with sync_playwright() as p:
     browser = p.chromium.launch()
     page = browser.new_page(viewport={"width": 794, "height": 1123})
-    page.goto(html_uri, wait_until="networkidle", timeout=120000)
-    page.evaluate("document.fonts.ready")
-    page.pdf(path=str(full_pdf_path), format="A4", print_background=True)
 
-    # Screenshot Cover (Page 1) & 6 Varied Activity Pages for Etsy Mockup
-    page.locator(".page").nth(0).screenshot(
-        path=str(job_dir / "listing_1_main_cover.png")
-    )
-    showcase_indices = [2, 33, 44, 54, 64, 82]  # A-Z, Counting, Matching, Patterns, Logic, Coloring
-    showcase_uris = []
-    for idx in showcase_indices:
-      tp = job_dir / f"prev_{idx}.png"
-      page.locator(".page").nth(idx).screenshot(path=str(tp))
-      showcase_uris.append(tp.as_uri())
+    for idx, p_item in enumerate(pages_data):
+      page_num = idx + 1
+      p_item["num"] = page_num
+      JOBS[job_id]["status"] = (
+          f"rendering_a4_pdf_pages ({page_num}/{len(pages_data)})"
+      )
 
-    # Render Fanned 6-Page Etsy Store Preview Image
-    mockup_html = Template(MOCKUP_TEMPLATE).render(
+      html_str = tpl.render(
+          page=p_item,
+          p=palette,
+          theme=req.theme,
+          book_title=book_title,
+          tagline=tagline,
+          feature_badges=feature_badges,
+          age_group=req.age_group,
+          total_pages=len(pages_data),
+      )
+      html_file = pages_dir / f"page_{page_num:03d}.html"
+      pdf_file = pages_dir / f"page_{page_num:03d}_{p_item['kind']}.pdf"
+      html_file.write_text(html_str, encoding="utf-8")
+
+      page.goto(html_file.as_uri(), wait_until="networkidle", timeout=60000)
+      page.evaluate("document.fonts.ready")
+      page.pdf(path=str(pdf_file), format="A4", print_background=True)
+      individual_pdfs.append(pdf_file)
+
+      kind = p_item["kind"]
+      if kind not in preview_map:
+        png_shot = previews_dir / f"preview_{kind}.png"
+        page.screenshot(path=str(png_shot))
+        preview_map[kind] = png_shot
+
+      html_file.unlink(missing_ok=True)
+
+    JOBS[job_id]["status"] = "rendering_store_mockup_and_video"
+    showcase_kinds = [
+        "alphabet",
+        "counting",
+        "matching",
+        "pattern",
+        "odd_one_out",
+        "coloring",
+    ]
+    showcase_uris = [
+        preview_map[k].as_uri() for k in showcase_kinds if k in preview_map
+    ]
+    while len(showcase_uris) < 6 and preview_map:
+      showcase_uris.append(next(iter(preview_map.values())).as_uri())
+
+    mockup_html = Template(MOCKUP_HTML).render(
+        p=palette,
         theme=req.theme,
-        p_color=req.primary_color,
-        s_color=req.secondary_color,
-        a_color=req.accent_color,
-        page_uris=showcase_uris,
+        total_pages=len(pages_data),
+        page_uris=showcase_uris[:6],
     )
-    mockup_path = job_dir / "mockup.html"
-    mockup_path.write_text(mockup_html, encoding="utf-8")
+    mockup_html_path = job_dir / "mockup.html"
+    mockup_html_path.write_text(mockup_html, encoding="utf-8")
 
     m_page = browser.new_page(viewport={"width": 1600, "height": 2000})
-    m_page.goto(mockup_path.as_uri(), wait_until="networkidle", timeout=60000)
+    m_page.goto(mockup_html_path.as_uri(), wait_until="networkidle", timeout=60000)
     m_page.evaluate("document.fonts.ready")
-    m_page.screenshot(path=str(job_dir / "listing_2_inside_preview.png"))
+    mockup_png_path = job_dir / "listing_2_inside_preview.png"
+    m_page.screenshot(path=str(mockup_png_path))
+    mockup_html_path.unlink(missing_ok=True)
     browser.close()
 
-  # Extract 10-Page Free Lead Magnet Sample
-  reader = PdfReader(str(full_pdf_path))
-  writer = PdfWriter()
-  sample_indices = [0, 1, 2, 28, 43, 53, 63, 73, 81, 99]
-  for idx in sample_indices:
-    if idx < len(reader.pages):
-      writer.add_page(reader.pages[idx])
-  with open(job_dir / "Free_10_Page_Sample.pdf", "wb") as f:
-    writer.write(f)
+  if "cover" in preview_map:
+    Image.open(preview_map["cover"]).save(job_dir / "listing_1_main_cover.png")
+
+  JOBS[job_id]["status"] = "merging_all_a4_pdfs"
+  safe_theme = re.sub(r"[^A-Za-z0-9]+", "_", req.theme).strip("_")
+  full_pdf_name = f"{safe_theme}_Activity_Workbook_{len(pages_data)}_Pages.pdf"
+  full_pdf_path = job_dir / full_pdf_name
+
+  merger = PdfWriter()
+  for pdf_f in individual_pdfs:
+    reader = PdfReader(str(pdf_f))
+    for pg in reader.pages:
+      merger.add_page(pg)
+  with open(full_pdf_path, "wb") as f_out:
+    merger.write(f_out)
+
+  sample_writer = PdfWriter()
+  sample_indices = sorted(
+      set([
+          0,
+          1,
+          2,
+          min(15, len(individual_pdfs) - 1),
+          min(28, len(individual_pdfs) - 1),
+          min(43, len(individual_pdfs) - 1),
+          min(53, len(individual_pdfs) - 1),
+          min(63, len(individual_pdfs) - 1),
+          min(82, len(individual_pdfs) - 1),
+          len(individual_pdfs) - 1,
+      ])
+  )
+  for s_idx in sample_indices[:10]:
+    r_sub = PdfReader(str(individual_pdfs[s_idx]))
+    sample_writer.add_page(r_sub.pages[0])
+  with open(job_dir / "Free_10_Page_Sample.pdf", "wb") as f_samp:
+    sample_writer.write(f_samp)
+
+  video_slides: list[tuple[Path, str]] = []
+  caption_map = [
+      ("cover", f"{len(pages_data)} Printable Pages • Ages {req.age_group}"),
+      ("alphabet", "26 Different Animals A–Z Tracing"),
+      ("counting", "Count Different Animals 1 to 15"),
+      ("matching", "Animal Twin Matching Puzzles"),
+      ("pattern", "What Comes Next? Animal Patterns"),
+      ("odd_one_out", "Spot the Odd Animal Out"),
+      ("coloring", "18 Bold-Line Animal Coloring Pages"),
+  ]
+  for k, cap in caption_map:
+    if k in preview_map:
+      video_slides.append((preview_map[k], cap))
+  video_slides.append((mockup_png_path, "Instant PDF Download • Print Unlimited"))
+
+  _build_promo_video_sync(
+      job_dir / "promo_preview_video.mp4",
+      video_slides,
+      palette,
+      book_title,
+  )
+
+  return full_pdf_name
 
 
-# --- ASYNC BACKGROUND PIPELINE ---
-async def run_book_pipeline(job_id: str, req: BookRequest):
-  theme_slug = req.theme.lower().replace(" ", "_")
+# --- ASYNC ORCHESTRATION PIPELINE ---
+async def run_dynamic_book_pipeline(job_id: str, req: DynamicBookRequest):
+  theme_slug = re.sub(r"[^a-z0-9]+", "_", req.theme.lower()).strip("_")
   job_dir = OUTPUT_ROOT / f"{theme_slug}_{job_id}"
-  assets_dir = CACHE_ROOT / theme_slug
+  cache_dir = CACHE_ROOT / theme_slug
   job_dir.mkdir(parents=True, exist_ok=True)
-  assets_dir.mkdir(parents=True, exist_ok=True)
+  cache_dir.mkdir(parents=True, exist_ok=True)
 
   try:
-    JOBS[job_id]["status"] = "generating_plan"
-    plan = await asyncio.to_thread(
-        _generate_theme_plan_sync, req.theme, req.age_group, assets_dir
+    JOBS[job_id]["status"] = "ai_planning_45_distinct_animals"
+    blueprint = await asyncio.to_thread(
+        _ai_generate_animal_blueprint_sync, req, cache_dir
     )
 
-    subjects = list(plan.get("coloring_subjects", []))[:18]
-    while len(subjects) < 18:
-      subjects.append(f"{req.theme} Star {len(subjects) + 1}")
+    # Calculate page counts to hit exact req.total_pages
+    remaining = max(10, req.total_pages - 29)
+    n_coloring = max(4, round(remaining * 0.26))
+    n_counting = max(3, round(remaining * 0.21))
+    n_matching = max(1, round(remaining * 0.14))
+    n_pattern = max(1, round(remaining * 0.14))
+    n_odd = max(1, round(remaining * 0.14))
+    n_paths = max(
+        1, remaining - (n_coloring + n_counting + n_matching + n_pattern + n_odd)
+    )
 
-    indexed_subjects = list(enumerate(subjects))
-    resolved_svgs: dict[int, str] = {}
-    batch_size = 9
-
-    for start_i in range(0, len(indexed_subjects), batch_size):
-      batch = indexed_subjects[start_i : start_i + batch_size]
-      JOBS[job_id]["status"] = (
-          f"generating_coloring_illustrations ({start_i}/{len(indexed_subjects)})"
-      )
-      batch_res = await asyncio.to_thread(
-          _generate_coloring_svgs_batch_sync,
-          req.theme,
-          batch,
-          assets_dir,
-      )
-      resolved_svgs.update(batch_res)
-      await asyncio.sleep(1.5)
-
-    coloring_pages = [
-        {"name": subj.upper(), "svg": resolved_svgs[idx]}
-        for idx, subj in indexed_subjects
+    all_upper = list(string.ascii_uppercase)
+    alpha_map = {
+        x["letter"].upper(): x["animal"] for x in blueprint.get("alphabets", [])
+    }
+    alpha_animals = [
+        (ltr, alpha_map.get(ltr, f"{req.theme} {ltr}")) for ltr in all_upper
     ]
 
-    # Build A-Z Tracing Pages (26)
-    icon_keys = ["ornament", "star", "tree", "gift", "snowman", "bell"]
-    icon_colors = [req.primary_color, req.accent_color, req.secondary_color, "#3B82F6", "#EC4899", "#F97316"]
-    all_uppercase = list(string.ascii_uppercase)
-    raw_alpha_map = {
-        x["letter"].upper(): x["word"] for x in plan.get("alphabets", [])
+    counting_animals = list(blueprint.get("counting_animals", []))
+    while len(counting_animals) < n_counting:
+      counting_animals.append(
+          alpha_animals[len(counting_animals) % 26][1]
+      )
+    counting_animals = counting_animals[:n_counting]
+
+    coloring_animals = list(blueprint.get("coloring_animals", []))
+    while len(coloring_animals) < n_coloring:
+      coloring_animals.append(
+          f"Cute {alpha_animals[len(coloring_animals) % 26][1]}"
+      )
+    coloring_animals = coloring_animals[:n_coloring]
+
+    # Build image generation tasks for every unique animal + cover
+    tasks: list[tuple[str, Path, int, str]] = []
+
+    sample_cast = ", ".join([a for _, a in alpha_animals[:5]])
+    cover_prompt = (
+        f"Colorful children's storybook cover illustration featuring cute baby"
+        f" {req.theme} animals ({sample_cast}) smiling together in a cheerful"
+        f" scenic landscape, {req.art_style_prompt}, vibrant colors, no text,"
+        " no letters"
+    )
+    tasks.append((cover_prompt, cache_dir / "cover.png", 1001, "cover"))
+
+    for i, (ltr, animal_name) in enumerate(alpha_animals):
+      p_str = (
+          f"Single cute baby {animal_name} ({req.theme}), {req.art_style_prompt},"
+          " centered full body, isolated on pure solid white background, no"
+          " text, no words, no letters"
+      )
+      tasks.append((p_str, cache_dir / f"alpha_{ltr}.png", 2000 + i, "sticker"))
+
+    for i, animal_name in enumerate(counting_animals):
+      p_str = (
+          f"Single cute smiling {animal_name} ({req.theme}),"
+          f" {req.art_style_prompt}, centered full body, isolated on pure"
+          " solid white background, no text, no numbers"
+      )
+      tasks.append((p_str, cache_dir / f"count_{i}.png", 3000 + i, "sticker"))
+
+    for i, animal_name in enumerate(coloring_animals):
+      p_str = (
+          f"Kids coloring book page of a cute {animal_name} ({req.theme}), very"
+          " thick bold clean black ink outlines only, pure white background,"
+          " zero shading, zero gray tones, large simple shapes for toddlers,"
+          " centered, no text"
+      )
+      tasks.append(
+          (p_str, cache_dir / f"coloring_{i}.png", 4000 + i, "coloring")
+      )
+
+    # Generate all real PNG animal illustrations in parallel batches
+    total_imgs = len(tasks)
+    JOBS[job_id]["status"] = f"generating_real_animal_pngs (0/{total_imgs})"
+
+    def _run_batch_pngs():
+      completed_count = 0
+      with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(_generate_animal_png_sync, pr, path, sd, md)
+            for pr, path, sd, md in tasks
+        ]
+        for fut in futures:
+          fut.result()
+          completed_count += 1
+          JOBS[job_id]["status"] = (
+              f"generating_real_animal_pngs ({completed_count}/{total_imgs})"
+          )
+
+    await asyncio.to_thread(_run_batch_pngs)
+
+    cover_uri = (cache_dir / "cover.png").as_uri()
+    alpha_uris = {
+        ltr: (cache_dir / f"alpha_{ltr}.png").as_uri() for ltr in all_upper
     }
-    alphabets = []
-    for i, ltr in enumerate(all_uppercase):
-      distractors = random.sample([l for l in all_uppercase if l != ltr], 5)
+    count_uris = [
+        (cache_dir / f"count_{i}.png").as_uri() for i in range(n_counting)
+    ]
+    coloring_uris = [
+        (cache_dir / f"coloring_{i}.png").as_uri() for i in range(n_coloring)
+    ]
+    all_sticker_uris = list(alpha_uris.values()) + count_uris
+
+    # Assemble 100 pages with different animals on every page
+    pages_data: list[dict] = [
+        {"kind": "cover", "cover_uri": cover_uri},
+        {"kind": "welcome", "animal_uri": alpha_uris["A"]},
+    ]
+
+    for i, (ltr, animal_name) in enumerate(alpha_animals):
+      distractors = random.sample([l for l in all_upper if l != ltr], 5)
       hunt_row = distractors + [ltr, ltr]
       random.shuffle(hunt_row)
-      alphabets.append({
+      pages_data.append({
+          "kind": "alphabet",
           "letter": ltr,
-          "word": raw_alpha_map.get(ltr, f"{req.theme} {ltr}"),
+          "animal": animal_name,
           "hunt": hunt_row,
-          "badge_svg": _mini_icon_svg(icon_keys[i % 6], icon_colors[i % 6], 66),
+          "animal_uri": alpha_uris[ltr],
       })
 
-    # Build Counting Pages 1-15 (15)
-    counting_pages = []
-    for n in range(1, 16):
-      ik = icon_keys[(n - 1) % 6]
-      ic = icon_colors[(n - 1) % 6]
-      sz = 46 if n <= 10 else 38
-      counting_pages.append({
-          "num": n,
-          "icon_svg": _mini_icon_svg(ik, ic, sz),
+    for n in range(1, n_counting + 1):
+      pages_data.append({
+          "kind": "counting",
+          "count_val": n,
+          "animal_label": counting_animals[n - 1],
+          "animal_uri": count_uris[n - 1],
+          "icon_px": 54 if n <= 10 else 44,
       })
 
-    # Build Visual Matching Pages (10)
-    matching_pages = []
-    for m_idx in range(10):
-      chosen = random.sample(list(zip(icon_keys, icon_colors)), 4)
-      left_svgs = [_mini_icon_svg(k, c, 48) for k, c in chosen]
-      right_svgs = list(left_svgs)
-      while right_svgs == left_svgs:
-        random.shuffle(right_svgs)
-      matching_pages.append({
-          "num": m_idx + 1,
-          "rows": [
-              {"left_svg": l, "right_svg": r}
-              for l, r in zip(left_svgs, right_svgs)
+    for m_i in range(n_matching):
+      chosen = random.sample(all_sticker_uris, 4)
+      right_side = list(chosen)
+      while right_side == chosen:
+        random.shuffle(right_side)
+      pages_data.append({
+          "kind": "matching",
+          "idx": m_i + 1,
+          "pairs": [{"left": l, "right": r} for l, r in zip(chosen, right_side)],
+      })
+
+    for p_i in range(n_pattern):
+      a_u, b_u, c_u = random.sample(all_sticker_uris, 3)
+      pages_data.append({
+          "kind": "pattern",
+          "idx": p_i + 1,
+          "sequences": [
+              [a_u, b_u, a_u, b_u, a_u],
+              [a_u, a_u, b_u, a_u, a_u],
+              [a_u, b_u, c_u, a_u, b_u],
+              [b_u, a_u, b_u, a_u, b_u],
           ],
       })
 
-    # Build Pattern Completion Pages (10)
-    pattern_pages = []
-    for p_idx in range(10):
-      pair = random.sample(list(zip(icon_keys, icon_colors)), 3)
-      a_ic = _mini_icon_svg(pair[0][0], pair[0][1], 52)
-      b_ic = _mini_icon_svg(pair[1][0], pair[1][1], 52)
-      c_ic = _mini_icon_svg(pair[2][0], pair[2][1], 52)
-      sequences = [
-          [a_ic, b_ic, a_ic, b_ic, a_ic],          # ABAB -> B
-          [a_ic, a_ic, b_ic, a_ic, a_ic],          # AABA -> B
-          [a_ic, b_ic, c_ic, a_ic, b_ic],          # ABCAB -> C
-          [b_ic, a_ic, b_ic, a_ic, b_ic],          # BABA -> A
-      ]
-      pattern_pages.append({"num": p_idx + 1, "sequences": sequences})
-
-    # Build Odd-One-Out Logic Pages (10)
-    odd_one_out = []
-    for o_idx in range(10):
+    for o_i in range(n_odd):
       rows = []
       for r in range(2):
-        main_pair = icon_keys[(o_idx + r) % 6], icon_colors[(o_idx + r) % 6]
-        odd_pair = icon_keys[(o_idx + r + 2) % 6], icon_colors[(o_idx + r + 3) % 6]
-        row_items = [
-            _mini_icon_svg(main_pair[0], main_pair[1], 72),
-            _mini_icon_svg(main_pair[0], main_pair[1], 72),
-            _mini_icon_svg(main_pair[0], main_pair[1], 72),
-            _mini_icon_svg(odd_pair[0], odd_pair[1], 72),
-        ]
+        pair_u = random.sample(all_sticker_uris, 2)
+        row_items = [pair_u[0], pair_u[0], pair_u[0], pair_u[1]]
         random.shuffle(row_items)
         rows.append(row_items)
-      odd_one_out.append({"num": o_idx + 1, "rows": rows})
+      pages_data.append({"kind": "odd_one_out", "idx": o_i + 1, "rows": rows})
 
-    JOBS[job_id]["status"] = "rendering_100_page_pdf_and_mockups"
-    html_rendered = Template(HTML_TEMPLATE).render(
-        theme=req.theme,
-        age_group=req.age_group,
-        p_color=req.primary_color,
-        s_color=req.secondary_color,
-        a_color=req.accent_color,
-        cover_svg=_builtin_cover_svg(req.primary_color, req.secondary_color, req.accent_color),
-        welcome_icon=_mini_icon_svg("gift", req.primary_color, 95),
-        alphabets=alphabets,
-        counting_pages=counting_pages,
-        matching_pages=matching_pages,
-        pattern_pages=pattern_pages,
-        odd_one_out=odd_one_out,
-        coloring_pages=coloring_pages,
+    for path_i in range(n_paths):
+      trail_animals = random.sample(all_sticker_uris, 4)
+      pages_data.append({
+          "kind": "paths",
+          "idx": path_i + 1,
+          "trails": [
+              {"animal_uri": trail_animals[r], "style": (path_i + r) % 3}
+              for r in range(4)
+          ],
+      })
+
+    for idx, animal_name in enumerate(coloring_animals):
+      pages_data.append({
+          "kind": "coloring",
+          "subject": animal_name.upper(),
+          "coloring_uri": coloring_uris[idx],
+      })
+
+    pages_data.append(
+        {"kind": "certificate", "animal_uri": alpha_uris["Z"]}
     )
-    html_path = job_dir / "workbook.html"
-    html_path.write_text(html_rendered, encoding="utf-8")
 
-    full_pdf_name = f"{req.theme}_Preschool_Activity_Pack_100_Pages.pdf"
-    full_pdf_path = job_dir / full_pdf_name
-
-    await asyncio.to_thread(
-        _render_pdf_and_store_assets_sync,
-        html_path.as_uri(),
-        full_pdf_path,
-        job_dir,
+    full_pdf_name = await asyncio.to_thread(
+        _render_individual_pdfs_and_merge_sync,
+        pages_data,
+        blueprint,
         req,
+        job_dir,
+        job_id,
     )
 
     JOBS[job_id]["status"] = "completed"
     JOBS[job_id]["output_dir"] = str(job_dir)
+    JOBS[job_id]["individual_pages_dir"] = str(job_dir / "pages")
     JOBS[job_id]["files"] = [
         full_pdf_name,
         "Free_10_Page_Sample.pdf",
         "listing_1_main_cover.png",
         "listing_2_inside_preview.png",
+        "promo_preview_video.mp4",
     ]
   except Exception as e:
     traceback.print_exc()
@@ -1083,13 +1163,21 @@ async def run_book_pipeline(job_id: str, req: BookRequest):
 
 # --- FASTAPI ENDPOINTS ---
 @app.post("/generate-book")
-async def create_book(req: BookRequest, background_tasks: BackgroundTasks):
+async def create_dynamic_book(
+    req: DynamicBookRequest, background_tasks: BackgroundTasks
+):
   job_id = uuid.uuid4().hex[:8]
-  JOBS[job_id] = {"job_id": job_id, "theme": req.theme, "status": "queued"}
-  background_tasks.add_task(run_book_pipeline, job_id, req)
+  JOBS[job_id] = {
+      "job_id": job_id,
+      "theme": req.theme,
+      "total_pages": req.total_pages,
+      "status": "queued",
+  }
+  background_tasks.add_task(run_dynamic_book_pipeline, job_id, req)
   return {
       "message": (
-          f"100-page '{req.theme}' commercial workbook generation started."
+          f"Generating '{req.theme}' workbook with 45 different animal PNGs"
+          f" ({req.total_pages} A4 pages + merged PDF + promo video)."
       ),
       "job_id": job_id,
       "check_status_url": f"/status/{job_id}",
